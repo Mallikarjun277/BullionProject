@@ -1,0 +1,21 @@
+@echo off
+cd C:\xampp
+
+echo Starting Apache...
+start "" apache_start.bat
+
+echo Starting MySQL...
+start "" mysql_start.bat
+
+echo starting Node Server...
+cd C:\Users\mpasupulet02\PW_Web\My_Learnings\nodejs_fs1
+start npm run dev
+
+echo starting Vue Server...
+cd C:\Users\mpasupulet02\PW_Web\My_Learnings\vue_projects\bullion_billing
+start npm run dev
+
+timeout /t 3 /nobreak >nul
+
+echo Opening URL in Chrome...
+start chrome http://localhost:5173
