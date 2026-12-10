@@ -13,6 +13,48 @@ const path = require("path");
 const fs = require("fs");
 
 // --------------------------------------------------
+// Startup Logging
+// --------------------------------------------------
+
+const logDirectory = app.getPath("userData");
+const logFile = path.join(logDirectory, "bullion-startup.log");
+
+function writeLog(message) {
+  const timestamp = new Date().toISOString();
+
+  try {
+    fs.mkdirSync(logDirectory, { recursive: true });
+
+    const lines = String(message)
+      .split(/\r?\n/)
+      .filter(line => line.length > 0);
+
+    for (const line of lines) {
+      fs.appendFileSync(
+        logFile,
+        `[${timestamp}] ${line}\n`,
+        "utf8"
+      );
+    }
+  } catch (error) {
+    console.error("Unable to write startup log:", error);
+  }
+}
+
+function logInfo(message) {
+  console.log(message);
+  writeLog(message);
+}
+
+function logError(message, error) {
+  console.error(message, error || "");
+
+  writeLog(
+    `${message}${error ? `: ${error.stack || error.message || error}` : ""}`
+  );
+}
+
+// --------------------------------------------------
 // Application State
 // --------------------------------------------------
 
@@ -59,6 +101,10 @@ const FRONTEND_INDEX = path.join(
   "index.html"
 );
 
+const BACKEND_ENV = path.join(backendDir, ".env");
+const BACKEND_PACKAGE = path.join(backendDir, "package.json");
+const BACKEND_MODULES = path.join(backendDir, "node_modules");
+
 // --------------------------------------------------
 // Utility Functions
 // --------------------------------------------------
@@ -101,7 +147,7 @@ async function waitForPort(
 
   for (let i = 0; i < maxAttempts; i++) {
     if (await isPortOpen(port)) {
-      console.log(`${serviceName} is running.`);
+      logInfo(`${serviceName} is running.`);
       return true;
     }
 
@@ -120,15 +166,17 @@ async function waitForPort(
 async function waitForBackendHealth(timeout = 60000) {
   const maxAttempts = Math.ceil(timeout / 1000);
 
+  const healthUrl =
+    `http://127.0.0.1:${CONFIG.backendPort}/health`;
+
+  logInfo(`Waiting for backend health check: ${healthUrl}`);
+
   for (let i = 0; i < maxAttempts; i++) {
     const isHealthy = await new Promise(resolve => {
-      const request = http.get(
-        `http://127.0.0.1:${CONFIG.backendPort}/health`,
-        response => {
-          response.resume();
-          resolve(response.statusCode === 200);
-        }
-      );
+      const request = http.get(healthUrl, response => {
+        response.resume();
+        resolve(response.statusCode === 200);
+      });
 
       request.setTimeout(2000, () => {
         request.destroy();
@@ -141,15 +189,23 @@ async function waitForBackendHealth(timeout = 60000) {
     });
 
     if (isHealthy) {
-      console.log("Backend health check successful.");
+      logInfo("Backend health check successful.");
       return true;
     }
 
     await delay(1000);
   }
 
+  writeLog(
+    `Backend health check timed out after ${timeout / 1000} seconds.`
+  );
+
+  writeLog(
+    `Backend expected URL: ${healthUrl}`
+  );
+
   throw new Error(
-    "Backend health check failed. Please check the backend logs."
+    `Backend health check failed after ${timeout / 1000} seconds. Log file: ${logFile}`
   );
 }
 
@@ -163,7 +219,11 @@ function startBatchFile(fileName) {
     fileName
   );
 
-  console.log(`Launching XAMPP: ${fileName}`);
+  logInfo(`Launching XAMPP: ${batchPath}`);
+
+  if (!fs.existsSync(batchPath)) {
+    throw new Error(`XAMPP batch file not found: ${batchPath}`);
+  }
 
   const child = spawn(
     "cmd.exe",
@@ -184,10 +244,7 @@ function startBatchFile(fileName) {
   );
 
   child.on("error", error => {
-    console.error(
-      `Failed to launch ${fileName}:`,
-      error
-    );
+    logError(`Failed to launch ${fileName}`, error);
   });
 
   child.unref();
@@ -200,11 +257,11 @@ async function ensureXamppService(
   port
 ) {
   if (await isPortOpen(port)) {
-    console.log(`${serviceName} is already running.`);
+    logInfo(`${serviceName} is already running.`);
     return;
   }
 
-  console.log(`Starting ${serviceName}...`);
+  logInfo(`Starting ${serviceName}...`);
 
   const scriptName =
     serviceName === "Apache"
@@ -219,11 +276,17 @@ async function ensureXamppService(
     60000
   );
 
-  console.log(`${serviceName} started successfully.`);
+  logInfo(`${serviceName} started successfully.`);
 }
 
 async function startXampp() {
-  console.log("Checking XAMPP services...");
+  logInfo("Checking XAMPP services...");
+
+  if (!fs.existsSync(CONFIG.xamppDir)) {
+    throw new Error(
+      `XAMPP directory not found: ${CONFIG.xamppDir}`
+    );
+  }
 
   await ensureXamppService(
     "Apache",
@@ -235,7 +298,47 @@ async function startXampp() {
     CONFIG.mysqlPort
   );
 
-  console.log("XAMPP services are ready.");
+  logInfo("XAMPP services are ready.");
+}
+
+// --------------------------------------------------
+// Backend Process Logging
+// --------------------------------------------------
+
+function attachProcessLogging(child, processName) {
+  if (child.stdout) {
+    child.stdout.on("data", data => {
+      const output = data.toString().trim();
+
+      if (output) {
+        logInfo(`[${processName}] ${output}`);
+      }
+    });
+  } else {
+    writeLog(`[${processName}] stdout stream is unavailable.`);
+  }
+
+  if (child.stderr) {
+    child.stderr.on("data", data => {
+      const output = data.toString().trim();
+
+      if (output) {
+        logError(`[${processName} ERROR] ${output}`);
+      }
+    });
+  } else {
+    writeLog(`[${processName}] stderr stream is unavailable.`);
+  }
+
+  child.on("error", error => {
+    logError(`${processName} process error`, error);
+  });
+
+  child.on("exit", (code, signal) => {
+    writeLog(
+      `${processName} exited. Code: ${code}, Signal: ${signal}`
+    );
+  });
 }
 
 // --------------------------------------------------
@@ -243,16 +346,39 @@ async function startXampp() {
 // --------------------------------------------------
 
 function startBackend() {
-  console.log(
+  logInfo(
     isDev
       ? "Starting Node backend in development mode..."
       : "Starting Node backend in production mode..."
   );
 
-  if (!fs.existsSync(BACKEND_ENTRY)) {
-    throw new Error(
-      `Backend entry file not found: ${BACKEND_ENTRY}`
+  logInfo(`Backend directory: ${backendDir}`);
+  logInfo(`Backend entry: ${BACKEND_ENTRY}`);
+  logInfo(`Backend environment file: ${BACKEND_ENV}`);
+  logInfo(`Backend package file: ${BACKEND_PACKAGE}`);
+  logInfo(`Backend node_modules: ${BACKEND_MODULES}`);
+
+  // Check required backend files.
+
+  const requiredPaths = [
+    { name: "Backend app.js", path: BACKEND_ENTRY },
+    { name: "Backend package.json", path: BACKEND_PACKAGE },
+    { name: "Backend .env", path: BACKEND_ENV },
+    { name: "Backend node_modules", path: BACKEND_MODULES }
+  ];
+
+  for (const item of requiredPaths) {
+    const exists = fs.existsSync(item.path);
+
+    writeLog(
+      `${item.name} exists: ${exists} (${item.path})`
     );
+
+    if (!exists) {
+      throw new Error(
+        `${item.name} not found: ${item.path}`
+      );
+    }
   }
 
   let child;
@@ -274,6 +400,8 @@ function startBackend() {
       }
     );
   } else {
+    logInfo("Launching packaged backend using Electron utility process...");
+
     child = utilityProcess.fork(
       BACKEND_ENTRY,
       [],
@@ -283,36 +411,19 @@ function startBackend() {
           ...process.env,
           NODE_ENV: "production"
         },
-        stdio: "pipe",
+        stdio: ["ignore", "pipe", "pipe"],
         serviceName: "Bullion Billing Backend"
       }
     );
   }
 
-  child.stdout?.on("data", data => {
-    console.log(
-      `[BACKEND] ${data.toString().trim()}`
-    );
-  });
+  if (!child) {
+    throw new Error("Backend process could not be created.");
+  }
 
-  child.stderr?.on("data", data => {
-    console.error(
-      `[BACKEND] ${data.toString().trim()}`
-    );
-  });
+  attachProcessLogging(child, "BACKEND");
 
-  child.on("error", error => {
-    console.error(
-      "Backend startup error:",
-      error
-    );
-  });
-
-  child.on("exit", (code, signal) => {
-    console.log(
-      `Backend exited. Code: ${code}, Signal: ${signal}`
-    );
-  });
+  logInfo("Backend process launch requested successfully.");
 
   return child;
 }
@@ -322,7 +433,7 @@ function startBackend() {
 // --------------------------------------------------
 
 function startFrontend() {
-  console.log("Starting Vue frontend...");
+  logInfo("Starting Vue frontend...");
 
   const child = spawn(
     "cmd.exe",
@@ -340,24 +451,7 @@ function startFrontend() {
     }
   );
 
-  child.stdout.on("data", data => {
-    console.log(
-      `[VUE] ${data.toString().trim()}`
-    );
-  });
-
-  child.stderr.on("data", data => {
-    console.error(
-      `[VUE] ${data.toString().trim()}`
-    );
-  });
-
-  child.on("error", error => {
-    console.error(
-      "Frontend startup error:",
-      error
-    );
-  });
+  attachProcessLogging(child, "VUE");
 
   return child;
 }
@@ -384,9 +478,11 @@ async function startApplicationServices() {
         `Production frontend not found: ${FRONTEND_INDEX}. Run npm run build in frontend first.`
       );
     }
+
+    logInfo(`Production frontend found: ${FRONTEND_INDEX}`);
   }
 
-  console.log("Application services are ready.");
+  logInfo("Application services are ready.");
 }
 
 // --------------------------------------------------
@@ -422,20 +518,21 @@ async function createWindow() {
       errorDescription,
       validatedURL
     ) => {
-      console.error("Frontend failed to load:", {
+      const message = JSON.stringify({
         errorCode,
         errorDescription,
         validatedURL
       });
+
+      logError(`Frontend failed to load: ${message}`);
     }
   );
 
   mainWindow.webContents.on(
     "render-process-gone",
     (event, details) => {
-      console.error(
-        "Renderer process crashed:",
-        details
+      logError(
+        `Renderer process crashed: ${JSON.stringify(details)}`
       );
     }
   );
@@ -443,31 +540,22 @@ async function createWindow() {
   mainWindow.webContents.on(
     "console-message",
     (event, details) => {
-      console.log(
-        "[BROWSER]",
-        details.message
-      );
+      writeLog(`[BROWSER] ${details.message}`);
     }
   );
 
   try {
     if (isDev) {
-      console.log(
-        "Loading development frontend:",
-        FRONTEND_URL
-      );
+      logInfo(`Loading development frontend: ${FRONTEND_URL}`);
 
       await mainWindow.loadURL(FRONTEND_URL);
     } else {
-      console.log(
-        "Loading production frontend:",
-        FRONTEND_INDEX
-      );
+      logInfo(`Loading production frontend: ${FRONTEND_INDEX}`);
 
       await mainWindow.loadFile(FRONTEND_INDEX);
     }
 
-    console.log("Frontend loaded successfully.");
+    logInfo("Frontend loaded successfully.");
 
     mainWindow.show();
 
@@ -476,14 +564,11 @@ async function createWindow() {
     }
 
   } catch (error) {
-    console.error(
-      "Electron frontend loading error:",
-      error
-    );
+    logError("Electron frontend loading error", error);
 
     dialog.showErrorBox(
       "Frontend Loading Error",
-      error.message
+      `${error.message}\n\nLog file: ${logFile}`
     );
 
     throw error;
@@ -505,12 +590,12 @@ function stopProcess(
 ) {
   if (!child) return;
 
-  console.log(`Stopping ${serviceName}...`);
+  logInfo(`Stopping ${serviceName}...`);
 
   if (isUtilityProcess) {
     child.kill();
 
-    console.log(`${serviceName} stopped.`);
+    logInfo(`${serviceName} stopped.`);
     return;
   }
 
@@ -526,18 +611,16 @@ function stopProcess(
     ],
     error => {
       if (error) {
-        console.log(
-          `${serviceName} may already be stopped.`
-        );
+        logInfo(`${serviceName} may already be stopped.`);
       } else {
-        console.log(`${serviceName} stopped.`);
+        logInfo(`${serviceName} stopped.`);
       }
     }
   );
 }
 
 function stopServices() {
-  console.log("Stopping application services...");
+  logInfo("Stopping application services...");
 
   stopProcess(
     backendProcess,
@@ -559,9 +642,15 @@ function stopServices() {
 
 app.whenReady().then(async () => {
   try {
-    console.log(
-      `Bullion Billing starting in ${isDev ? "development" : "production"} mode`
-    );
+    writeLog("========================================");
+    logInfo("Bullion Billing startup initiated.");
+    logInfo(`Mode: ${isDev ? "development" : "production"}`);
+    logInfo(`App version: ${app.getVersion()}`);
+    logInfo(`User data directory: ${logDirectory}`);
+    logInfo(`Log file: ${logFile}`);
+    logInfo(`Packaged: ${app.isPackaged}`);
+    logInfo(`App path: ${rootDir}`);
+    logInfo(`Resources path: ${process.resourcesPath}`);
 
     await startXampp();
 
@@ -569,19 +658,14 @@ app.whenReady().then(async () => {
 
     await createWindow();
 
-    console.log(
-      "Bullion Billing started successfully."
-    );
+    logInfo("Bullion Billing started successfully.");
 
   } catch (error) {
-    console.error(
-      "Application startup failed:",
-      error
-    );
+    logError("Application startup failed", error);
 
     dialog.showErrorBox(
       "Bullion Billing Startup Error",
-      error.message
+      `${error.message}\n\nPlease share this log file:\n${logFile}`
     );
 
     app.quit();

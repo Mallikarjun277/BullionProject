@@ -9,7 +9,8 @@
     "build:frontend": "npm --prefix frontend run build",
     "start:frontend": "npm --prefix frontend run dev",
     "start:backend": "npm --prefix backend run dev",
-    "dist": "npm run build:frontend && electron-builder"
+    "install:backend": "npm --prefix backend ci --omit=dev",
+    "dist": "npm run install:backend && npm run build:frontend && electron-builder"
   },
   "devDependencies": {
     "concurrently": "^9.2.5",
@@ -21,6 +22,7 @@
     "appId": "com.trimurti.jewellers",
     "productName": "Trimurti Jewellers",
     "asar": true,
+    "compression": "store",
     "directories": {
       "output": "release"
     },
@@ -35,7 +37,15 @@
         "to": "backend",
         "filter": [
           "**/*",
+          "!node_modules/**",
           ".env"
+        ]
+      },
+      {
+        "from": "backend/node_modules",
+        "to": "backend/node_modules",
+        "filter": [
+          "**/*"
         ]
       }
     ],
